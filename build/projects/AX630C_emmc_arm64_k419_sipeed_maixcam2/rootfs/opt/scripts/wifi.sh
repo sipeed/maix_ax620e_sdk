@@ -20,16 +20,64 @@ function gen_hostapd_conf() {
 	echo "ieee80211n=1"
 }
 
-function dhcp_client_run()
+# DHCP is managed separately by udhcpc.service.
+function wifi_scan_only()
 {
-    # DHCP is owned by udhcpc.service. wifi.service pulls it in for STA and
-    # no-marker default-STA mode, so do not start a second client here.
-    return
+    echo "WiFi: starting wlan0 without a network profile" >&2
+    wpa_supplicant -i wlan0 -Dnl80211 -C /var/run/wpa_supplicant
 }
 
 function wpa_supplicant_run()
 {
-    wpa_supplicant -i wlan0 -Dnl80211 -c /etc/wpa_supplicant.conf
+    # Override missing or nonstandard control paths so Settings can use wpa_cli.
+    wpa_supplicant -O /var/run/wpa_supplicant -i wlan0 -Dnl80211 -c /etc/wpa_supplicant.conf ||
+        wifi_scan_only
+}
+
+function write_sta_config()
+{
+    local LC_ALL=C ssid pass network
+    if [ -e /boot/wpa_supplicant.conf ]; then
+        cat /boot/wpa_supplicant.conf
+        return
+    fi
+
+    echo "ctrl_interface=/var/run/wpa_supplicant" || return 1
+    # Read at most the byte limit plus CRLF and one extra byte. Reject NULs.
+    if [ ! -f /boot/wifi.ssid ] || [ ! -f /boot/wifi.pass ] ||
+       IFS= read -r -d '' -n 35 ssid < /boot/wifi.ssid ||
+       IFS= read -r -d '' -n 66 pass < /boot/wifi.pass; then
+        echo "WiFi: missing or malformed credentials, skipping auto-connect" >&2
+        return 0
+    fi
+    ssid=${ssid%$'\n'}
+    ssid=${ssid%$'\r'}
+    pass=${pass%$'\n'}
+    pass=${pass%$'\r'}
+    if (( ${#ssid} < 1 || ${#ssid} > 32 || ${#pass} < 8 || ${#pass} > 63 )) ||
+       [[ $ssid$pass == *$'\n'* || $ssid$pass == *$'\r'* ]]; then
+        echo "WiFi: invalid SSID or passphrase, skipping auto-connect" >&2
+        return 0
+    fi
+    if network=$(printf '%s\n' "$pass" | wpa_passphrase "$ssid"); then
+        # Do not persist the plaintext password comment.
+        printf '%s\n' "$network" | sed '/^[[:space:]]*#/d'
+    else
+        echo "WiFi: cannot generate network profile, skipping auto-connect" >&2
+    fi
+}
+
+function start_sta()
+{
+    local tmp
+    # mktemp creates a private file. Never start with a partially written profile.
+    if tmp=$(mktemp /etc/wpa_supplicant.conf.XXXXXX) &&
+       write_sta_config > "$tmp" && mv -fT "$tmp" /etc/wpa_supplicant.conf; then
+        wpa_supplicant_run
+    else
+        [ -z "$tmp" ] || rm -f "$tmp"
+        wifi_scan_only
+    fi
 }
 
 function wifi_processes_stop()
@@ -45,32 +93,7 @@ function wpa_supplicant_start()
     if [ -e /boot/wifi.sta ]
 	then
 		echo "wifi mode: sta"
-		if [ -e /boot/wpa_supplicant.conf ]
-		then
-			cp /boot/wpa_supplicant.conf /etc/wpa_supplicant.conf || return 1
-			chmod 0600 /etc/wpa_supplicant.conf || return 1
-		else
-			ssid=""
-			pass=""
-			if [ -e /boot/wifi.ssid ]
-			then
-				echo -n "ssid: "
-				cat /boot/wifi.ssid
-				ssid=`cat /boot/wifi.ssid`
-			fi
-			if [ -e /boot/wifi.pass ]
-			then
-				pass=`cat /boot/wifi.pass`
-			fi
-			if [ ! -z "${ssid}${pass}" ]
-			then
-				echo "ctrl_interface=/var/run/wpa_supplicant" > /etc/wpa_supplicant.conf || return 1
-				wpa_passphrase "$ssid" "$pass" >> /etc/wpa_supplicant.conf || return 1
-				chmod 0600 /etc/wpa_supplicant.conf || return 1
-			fi
-		fi
-		wpa_supplicant_run
-        dhcp_client_run
+		start_sta
 	elif [ -e /boot/wifi.ap ]
 	then
 		echo "wifi mode: ap"
@@ -145,7 +168,6 @@ function wpa_supplicant_start()
             wpa_passphrase ${default_wifi_ssid} ${default_wifi_passwd} >> /etc/wpa_supplicant.conf
             wpa_supplicant_run
         fi
-		dhcp_client_run
 	fi
 }
 
@@ -177,7 +199,6 @@ function wifi_start()
 
     if lsmod | grep -q aic8800_fdrv; then
         echo "aic8800_fdrv already loaded"
-        exit 1
     else
         insmod /soc/ko/aic8800_fdrv.ko
     fi
